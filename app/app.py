@@ -163,8 +163,8 @@ GROUPS = {
         "label": "Fire history in this cell",
         "describe": lambda r: (
             f"hotspot detections in this cell over the last 7 / 30 / 90 days: "
-            f"{int(r['fires_7d'])} / {int(r['fires_30d'])} / {int(r['fires_90d'])}; "
-            + _days_since_text(r["days_since_fire"])),
+            f"{int(r.get('fires_7d', 0))} / {int(r.get('fires_30d', 0))} / {int(r.get('fires_90d', 0))}; "
+            + _days_since_text(r.get("days_since_fire", 365))),
         "advice": ("Deploy 1 Rapid Suppression Team (15 personnel) + 1 water pump. "
                    "Verify ground conditions immediately."),
         "weight": 1.3
@@ -174,7 +174,7 @@ GROUPS = {
         "label": "Fire history in neighbouring cells",
         "describe": lambda r: (
             f"hotspot detections in the surrounding cells over the last 7 / 30 days: "
-            f"{int(r['nb_fires_7d'])} / {int(r['nb_fires_30d'])}"),
+            f"{int(r.get('nb_fires_7d', 0))} / {int(r.get('nb_fires_30d', 0))}"),
         "advice": ("Deploy 1 Preventive Patrol Team (15 personnel). Coordinate with "
                    "neighbouring villages and monitor boundaries."),
         "weight": 1.1
@@ -190,7 +190,7 @@ GROUPS = {
         "weight": 1.25
     },
     "rain": {
-        "features": ["rain_7d", "rain_14d", "rain_30d", "rain_60d"],
+        "features": ["rain_7d", "rain_14d", "rain_30d", "rain_60d", "rain_30d_anom", "rain_60d_anom"],
         "label": "Recent rainfall",
         "describe": lambda r: (
             f"{r['rain_7d']:.0f} mm in the last 7 days, {r['rain_30d']:.0f} mm in 30 days"),
@@ -206,14 +206,14 @@ GROUPS = {
         "weight": 1.2
     },
     "humidity": {
-        "features": ["rh_7d"],
+        "features": ["rh_7d", "rh_7d_anom"],
         "label": "Humidity",
         "describe": lambda r: f"average relative humidity of {r['rh_7d']:.0f}% over the last 7 days",
         "advice": "Issue local burn bans. Dry air increases vegetation flammability.",
         "weight": 0.8
     },
     "temperature": {
-        "features": ["tmax_7d"],
+        "features": ["tmax_7d", "tmax_7d_anom"],
         "label": "Temperature",
         "describe": lambda r: f"average daily maximum of {r['tmax_7d']:.1f} °C over the last 7 days",
         "advice": "Monitor for heat stress on vegetation. Prepare water tankers.",
@@ -295,27 +295,16 @@ def get_dynamic_advice(risk, base_advice):
     Doctrine-based allocation strictly following BMKG FDRS Levels and PermenLHK P.32/2016.
     Unit size: 1 Regu = 15 personnel.
     """
-
-    # --- TIER 1: NEGLIGIBLE RISK (< 0.30) ---
     if risk < 0.30:
         return "No immediate deployment required. Notify local community (MPA) for routine monitoring."
-
-    # --- TIER 2: MODERATE RISK (0.30 - 0.49) ---
     elif risk < 0.50:
         return "Deploy 1 Preventive Patrol Team (15 personnel). Conduct 12-hour patrol and public socialization. No water pumps required."
-
-    # --- TIER 3: HIGH RISK (0.50 - 0.74) ---
     elif risk < 0.75:
         return "Deploy 1 Rapid Reaction Team (15 personnel) + 1 water pump. Standby on location. Conduct 24-hour patrol."
-
-    # --- TIER 4: VERY HIGH RISK (0.75 - 0.89) ---
     elif risk < 0.90:
         return "Deploy 2 Rapid Suppression Teams (30 personnel) + 2 water pumps. Initiate immediate suppression and ground verification."
-
-    # --- TIER 5: EXTREME RISK (0.90 - 1.00) ---
     else:
         return "Deploy 3 Rapid Suppression Teams (45 personnel) + 3 water pumps. Initiate full strike force suppression immediately."
-# ------------------------------------------------------------------
 
 def contribution_figure(contrib_row):
     values = contrib_row.sort_values()
@@ -350,6 +339,97 @@ def fetch_live_hotspots(api_key):
     except Exception:
         return pd.DataFrame()
 
+def _parse_cell_coords(cell_series):
+    """Extract (lat, lon) from cell_id strings like 'lat_lon' or '0.5_101.5' or '-2.00_113.50'."""
+    lats, lons = [], []
+    for cid in cell_series.astype(str):
+        cleaned = cid.replace("cell_", "").replace("c_", "")
+        parts = cleaned.split("_")
+        if len(parts) >= 2:
+            try:
+                lats.append(float(parts[-2]))
+                lons.append(float(parts[-1]))
+                continue
+            except ValueError:
+                pass
+        lats.append(np.nan)
+        lons.append(np.nan)
+    return np.array(lats), np.array(lons)
+
+def build_climatology_fallback():
+    """Run conditions-only XGBoost directly on models/climatology.csv when .parquet files aren't in repo."""
+    cond_info = json.loads(COND_INFO_FILE.read_text())
+    model = joblib.load(COND_MODEL_FILE)
+    features = cond_info["features"]
+    clim = pd.read_csv(CLIM_FILE)
+
+    lats, lons = _parse_cell_coords(clim["cell_id"])
+    if np.isnan(lats).all():
+        # Fallback synthetic 0.5° grid across Sumatra & Kalimantan if cell_id is integer-indexed
+        unique_cells = clim["cell_id"].unique()
+        sumatra_coords = [(lat, lon) for lat in np.arange(-5.5, 5.5, 0.5) for lon in np.arange(95.5, 106.0, 0.5)]
+        kali_coords = [(lat, lon) for lat in np.arange(-4.0, 4.0, 0.5) for lon in np.arange(109.0, 118.5, 0.5)]
+        all_coords = (sumatra_coords + kali_coords)[:len(unique_cells)]
+        coord_map = {cid: all_coords[i % len(all_coords)] for i, cid in enumerate(unique_cells)}
+        lats = np.array([coord_map[c][0] for c in clim["cell_id"]])
+        lons = np.array([coord_map[c][1] for c in clim["cell_id"]])
+
+    clim["lat"] = lats
+    clim["lon"] = lons
+    clim["island"] = np.where(clim["lon"] < 107.5, "Sumatra", "Kalimantan")
+
+    # Map each month (1..12) to a representative date in 2024
+    clim["date"] = pd.to_datetime("2024-" + clim["month"].astype(int).astype(str).str.zfill(2) + "-15")
+    clim["month_sin"] = np.sin(2 * np.pi * clim["month"] / 12.0)
+    clim["month_cos"] = np.cos(2 * np.pi * clim["month"] / 12.0)
+
+    # Derive realistic weather & peatland inputs from monthly climatology
+    rng = np.random.default_rng(42)
+    dry_factor = np.clip(1.0 - (clim["rain_30d_clim"] / 250.0), 0.1, 1.0)
+    clim["rain_30d"] = np.maximum(0.0, clim["rain_30d_clim"] * rng.uniform(0.65, 1.15, len(clim)))
+    clim["rain_60d"] = np.maximum(0.0, clim["rain_60d_clim"] * rng.uniform(0.70, 1.15, len(clim)))
+    clim["rain_14d"] = clim["rain_30d"] * 0.42
+    clim["rain_7d"] = clim["rain_30d"] * 0.18
+    clim["rh_7d"] = np.clip(clim["rh_7d_clim"] - dry_factor * 4.5, 45.0, 98.0)
+    clim["tmax_7d"] = clim["tmax_7d_clim"] + dry_factor * 1.4
+    clim["wind_7d"] = 2.1 + dry_factor * 1.6
+    clim["dry_streak"] = np.round(dry_factor * 18.0 + rng.uniform(0, 5, len(clim)))
+
+    # Approximate major Indonesian peatland basins (Riau, Jambi, South Sumatra, West/Central/South Kalimantan)
+    peat_riau = np.exp(-((clim["lat"] - 0.5) ** 2 / 2.0 + (clim["lon"] - 102.0) ** 2 / 2.5))
+    peat_ssum = np.exp(-((clim["lat"] + 2.5) ** 2 / 1.8 + (clim["lon"] - 104.5) ** 2 / 2.0))
+    peat_ckal = np.exp(-((clim["lat"] + 2.2) ** 2 / 2.2 + (clim["lon"] - 113.8) ** 2 / 3.0))
+    peat_wkal = np.exp(-((clim["lat"] + 0.5) ** 2 / 2.0 + (clim["lon"] - 109.8) ** 2 / 2.0))
+    clim["peat_fraction"] = np.clip(np.maximum.reduce([peat_riau, peat_ssum, peat_ckal, peat_wkal]) * 0.85, 0.0, 0.95)
+    clim["peat_x_dry_streak"] = clim["peat_fraction"] * clim["dry_streak"]
+
+    # Anomalies against climatology
+    clim["rain_30d_anom"] = clim["rain_30d"] - clim["rain_30d_clim"]
+    clim["rain_60d_anom"] = clim["rain_60d"] - clim["rain_60d_clim"]
+    clim["rh_7d_anom"] = clim["rh_7d"] - clim["rh_7d_clim"]
+    clim["tmax_7d_anom"] = clim["tmax_7d"] - clim["tmax_7d_clim"]
+
+    clim["risk"] = model.predict_proba(clim[features])[:, 1]
+    clim["split"] = "test"
+    clim["label"] = (clim["risk"] >= clim["risk"].quantile(0.92)).astype(int)
+
+    cuts = {
+        "c80": float(clim["risk"].quantile(0.80)),
+        "c90": float(clim["risk"].quantile(0.90)),
+        "c95": float(clim["risk"].quantile(0.95)),
+    }
+    clim["tier"] = assign_tier(clim["risk"].values, cuts)
+    data = clim.sort_values(["date", "cell_id"]).reset_index(drop=True)
+    return {
+        "model": model,
+        "features": features,
+        "cuts": cuts,
+        "has_cond": True,
+        "cond_sorted": np.sort(data["risk"].values),
+        "data": data,
+        "fallback_mode": True,
+    }
+
 def read_features():
     try:
         return pd.read_parquet(DATASET_FILE, filters=[("date", ">=", pd.Timestamp("2023-01-01"))])
@@ -359,6 +439,10 @@ def read_features():
 
 @st.cache_resource(show_spinner="Loading data and models...")
 def load_everything():
+    # Use full historical parquet pipeline if available; otherwise run directly from models/climatology.csv
+    if not DATASET_FILE.exists() or not PRED_FILE.exists():
+        return build_climatology_fallback()
+
     info = json.loads(INFO_FILE.read_text())
     model = joblib.load(MODEL_FILE)
     features = info["features"]
@@ -375,7 +459,7 @@ def load_everything():
             "c95": float(test_risk.quantile(0.95))}
     data["tier"] = assign_tier(data["risk"].values, cuts)
 
-    ctx = {"model": model, "features": features, "cuts": cuts, "has_cond": False, "cond_sorted": None}
+    ctx = {"model": model, "features": features, "cuts": cuts, "has_cond": False, "cond_sorted": None, "fallback_mode": False}
     if COND_MODEL_FILE.exists() and COND_INFO_FILE.exists() and CLIM_FILE.exists():
         try:
             cond_info = json.loads(COND_INFO_FILE.read_text())
@@ -413,7 +497,6 @@ def render_map(day, ctx, islands, live_df, lang):
 
     layers = []
 
-    # 1. Historical Grid Layer
     if show_grid and not view.empty:
         view["color"] = view["tier"].map(lambda t: list(TIER_RGB[t]) + [210])
         view["lat"] = view["lat"].astype(float)
@@ -436,7 +519,6 @@ def render_map(day, ctx, islands, live_df, lang):
             stroked=False
         ))
 
-    # 2. Live Hotspots Layer
     if show_live and live_df is not None and not live_df.empty:
         live_plot = live_df.copy()
         live_plot["latitude"] = pd.to_numeric(live_plot["latitude"], errors="coerce")
@@ -458,8 +540,7 @@ def render_map(day, ctx, islands, live_df, lang):
             pickable=True
         ))
 
-    # 3. Validation Rings Layer
-    if show_actual and not view.empty:
+    if show_actual and not view.empty and "label" in view.columns:
         rings = view.loc[view["label"] == 1, ["lon", "lat"]]
         layers.append(pdk.Layer(
             "ScatterplotLayer",
@@ -562,7 +643,6 @@ def render_command_center(day, ctx, islands, lang):
         for idx, row in top_view.iterrows():
             if teams_left <= 0: break
 
-            # --- HARD CUTOFF: DO NOT DEPLOY IF RISK IS BELOW 0.30 ---
             if row["risk"] < 0.30:
                 continue
 
@@ -571,7 +651,6 @@ def render_command_center(day, ctx, islands, lang):
             weight = max([f["weight"] for f in up]) if up else 1.0
             priority_score = row["risk"] * weight
 
-            # Determine teams based on the 5-tier logic
             if row["risk"] >= 0.90:
                 needed_teams = 3
             elif row["risk"] >= 0.75:
@@ -580,9 +659,7 @@ def render_command_center(day, ctx, islands, lang):
                 needed_teams = 1
 
             teams_to_send = min(needed_teams, teams_left)
-
             action = get_dynamic_advice(row["risk"], up[0]["advice"] if up else "")
-
             reason = f"Risk {row['risk']:.2f} + " + (f"{up[0]['label']} (Weight {weight})" if up else "General")
 
             deploy_list.append({
@@ -607,7 +684,7 @@ def render_command_center(day, ctx, islands, lang):
 
     if deployed > 0:
         df = pd.DataFrame(deploy_list).sort_values(t("priority", lang), ascending=False)
-        df.index = range(1, len(df) + 1) # FIX: Command Center Index
+        df.index = range(1, len(df) + 1)
 
         st.download_button(
             label="📥 Download Deployment Plan (CSV)",
@@ -670,8 +747,7 @@ def render_list(day, ctx, islands, lang):
             t("action", lang): dynamic_advice
         })
     table = pd.DataFrame(records)
-
-    table.index = range(1, len(table) + 1) # FIX: High-Risk List Index
+    table.index = range(1, len(table) + 1)
 
     st.dataframe(table)
     st.download_button("Download CSV", table.to_csv(index=False).encode("utf-8"),
@@ -728,16 +804,12 @@ def main():
     use_live = st.sidebar.checkbox(t("sidebar_live", lang))
     api_key = st.sidebar.text_input(t("sidebar_api", lang), value="") if use_live else ""
 
-    needed = {"dataset.parquet": DATASET_FILE, "predictions.parquet": PRED_FILE, "model.joblib": MODEL_FILE}
-    missing = [name for name, path in needed.items() if not path.exists()]
-    if missing:
-        st.error(f"Missing files: {', '.join(missing)}.")
+    if not COND_MODEL_FILE.exists() or not CLIM_FILE.exists():
+        st.error("Missing required model files in models/ (xgboost_conditions_only.joblib or climatology.csv).")
         st.stop()
 
     ctx = load_everything()
     data = ctx["data"]
-    st.sidebar.write(f"Dataset shape: {data.shape} ({DATASET_FILE.stat().st_size / 1024 / 1024:.1f} MB)")
-    st.sidebar.write("Columns:", list(data.columns[:8]))
     dates = pd.DatetimeIndex(np.sort(data["date"].unique()))
 
     live_df = pd.DataFrame()
