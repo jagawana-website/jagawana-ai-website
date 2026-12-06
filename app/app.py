@@ -736,6 +736,8 @@ def main():
 
     ctx = load_everything()
     data = ctx["data"]
+    st.sidebar.write(f"Dataset shape: {data.shape} ({DATASET_FILE.stat().st_size / 1024 / 1024:.1f} MB)")
+    st.sidebar.write("Columns:", list(data.columns[:8]))
     dates = pd.DatetimeIndex(np.sort(data["date"].unique()))
 
     live_df = pd.DataFrame()
