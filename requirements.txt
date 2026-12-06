@@ -11,3 +11,4 @@ pyarrow
 streamlit
 geopandas
 shapely
+pyarrow
